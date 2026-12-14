@@ -44,6 +44,8 @@ npm run dev
 |---|---|
 | `npm run dev` | 开发服务器 |
 | `npm test` | 单元测试（Node 自带 test runner + `tsx`） |
+| `npm run eval:gate -- --eval <id> --min 9` | 评测回归门槛：均分不达标退出码 1 |
+| `npm run eval:gate -- --list` | 列出最近的评测及其 id |
 | `npm run lint` | ESLint |
 | `npm run db:migrate` | 应用 schema 变更，生成迁移文件 |
 | `npm run db:studio` | 可视化查看数据库（`prisma studio`） |
@@ -63,6 +65,7 @@ npm test
 | `src/lib/agent/sse.test.ts` | 同一份数据按任意字节数切块，解码结果必须一样 |
 | `src/lib/agent/tree.test.ts` | 父子关系、孤儿节点当根、同级排序 |
 | `src/lib/runs.test.ts` | 按 runId 分组、token 不重复计数、失败判定 |
+| `src/lib/eval/gate.test.ts` | 回归门槛判定：空数据集、等于阈值、低于阈值、有用例没分数 |
 
 **为什么用 Node 自带的 test runner，不装 Vitest/Jest**：被测的都是纯函数，不需要 mock 框架、组件渲染和快照。`tsx` 本来就在依赖里，`tsx --test` 直接能跑 `.ts` 和 `@/` 别名 —— 少一套构建工具、少一份配置。等要测 React 组件或需要 mock 模块时再换也不迟。
 
@@ -76,9 +79,50 @@ npm test
 
 **不需要配 secret**：单测都是纯函数，`prisma generate` 只读 schema 生成类型、不连数据库。workflow 里那两个 `POSTGRES_*` 是假值，仅仅让 generate 不报「变量未找到」。
 
+### 评测回归门槛（eval gate）
+
+评测页是给人看的；CI 需要的是一个**退出码**。
+
+```bash
+npm run eval:gate -- --list                    # 找评测 id
+npm run eval:gate -- --eval <id> --min 9       # 均分 >= 9 才通过
+```
+
+一次跑完整个数据集，逐条打印分数，最后和阈值比较：
+
+```
+有分数 5/5，均分 8.00（阈值 9）
+❌ 未通过：均分低于阈值     # 退出码 1
+```
+
+- **已跑过的用例直接复用数据库结果**，不重复花钱；想强制重跑就新建一次评测（历史不可变）
+- 退出码：`0` 通过 / `1` 均分低于阈值 / `2` 参数错误或无法判定
+- **判分失败不进均分，也不会被当成 0 分**：它让 gate 进入「无法判定」（退出码 2）。没测出来的东西不能算通过 —— 这和 `parse-judge.ts` 里「解析失败必须抛异常」是同一条原则
+- 逻辑抽在 `src/lib/eval/run-case.ts`，网页和 CLI 共用同一套；判定规则是纯函数 `src/lib/eval/gate.ts`，有单测
+
+**为什么值得有**：人工看分数不可规模化，prompt 改坏了也没有东西会拦。挂进 CI 之后，评测才从「演示」变成「基础设施」。接 CI 时建议用**手动触发**（`workflow_dispatch`）并注入 `DEEPSEEK_API_KEY` —— 每次 push 都真跑模型会把钱烧在没必要的提交上。
+
+### 在 GitHub Actions 里手动触发
+
+`.github/workflows/eval-gate.yml` 是 `workflow_dispatch`：在 Actions 页面选它，填 `eval_id` 和阈值，点 Run。
+
+它需要三个**仓库 secret**，值只通过 secret 注入，不写进任何提交：
+
+| secret | 来源 |
+|---|---|
+| `POSTGRES_PRISMA_URL` | 本地 `.env` 里的同名变量（连接池） |
+| `POSTGRES_URL_NON_POOLING` | 本地 `.env` 里的同名变量（直连） |
+| `DEEPSEEK_API_KEY` | 本地 `.env` 里的同名变量 |
+
+没配时 workflow 第一步会明确写出缺哪个，不会在 Prisma 连接处甩一句看不懂的错。
+
+**注意它连的是生产库**：gate 是幂等的，已有结果的用例直接复用、不重复花钱；只有评测没跑完时才会写新结果。真要跑全新评测，先想清楚成本。
+
 ## 项目结构
 
 ```
+scripts/
+└── eval-gate.ts                   ★ 评测回归门槛 CLI（npm run eval:gate）
 src/
 ├── app/
 │   ├── page.tsx                    主页：读数条 + 表单 + 历史运行列表
@@ -124,7 +168,9 @@ src/
     │   └── tree.ts                 平铺数组 → 树
     ├── eval/
     │   ├── judge.ts                LLM-as-judge：选判分模型 + 调模型 + 兜底
-    │   └── parse-judge.ts          ★ judge 输出的容错解析（可脱离服务单测）
+    │   ├── parse-judge.ts          ★ judge 输出的容错解析（可脱离服务单测）
+    │   ├── run-case.ts             跑一条用例（作答 → 判分 → 落库），网页和 CLI 共用
+    │   └── gate.ts                 ★ 回归门槛判定（纯函数，有单测）
     ├── tools/
     │   ├── index.ts                工具注册表
     │   ├── query-spans.ts          查平台自己的历史记录

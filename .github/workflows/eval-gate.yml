@@ -1,0 +1,77 @@
+# 评测回归门槛 —— 手动触发。
+#
+# 为什么是 workflow_dispatch 而不是 push：
+#   这个 workflow 会真调模型（被测 + judge 两次调用），每次 push 都跑会把钱
+#   烧在和评测无关的提交上。需要验证评测时，手动填评测 id 跑一次。
+#
+# 为什么需要 secrets（值不写进仓库）：
+#   评测数据在 Neon Postgres 里，gate 要读数据集、prompt 版本和历史结果；
+#   没跑过的用例还需要 DeepSeek key。三个值都由仓库 secret 注入：
+#     POSTGRES_PRISMA_URL / POSTGRES_URL_NON_POOLING / DEEPSEEK_API_KEY
+#   没配时下面第一步会明确报缺哪个，而不是在 Prisma 连接处给一句看不懂的错。
+#
+# 注意：这个 workflow 连的是**生产库**。gate 是幂等的，已有结果的用例直接复用、
+# 不重复花钱；只有评测没跑完时才会写新结果。要跑「全新评测」建议先想清楚成本。
+
+name: 评测回归门槛
+
+on:
+  workflow_dispatch:
+    inputs:
+      eval_id:
+        description: "要跑的评测 id（本地 `npm run eval:gate -- --list` 查）"
+        required: true
+        type: string
+      min_score:
+        description: "均分阈值，0–10"
+        required: false
+        default: "8"
+        type: string
+
+# 同一次评测同时只跑一个，避免两个 job 抢写同一批结果
+concurrency:
+  group: eval-gate-${{ inputs.eval_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      POSTGRES_PRISMA_URL: ${{ secrets.POSTGRES_PRISMA_URL }}
+      POSTGRES_URL_NON_POOLING: ${{ secrets.POSTGRES_URL_NON_POOLING }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      # 只检查「有没有配」，绝不回显值。缺了就早点报，别让 Prisma 甩一句连接失败
+      - name: 检查 secrets 是否已配置
+        run: |
+          missing=""
+          if [ -z "$POSTGRES_PRISMA_URL" ]; then missing="$missing POSTGRES_PRISMA_URL"; fi
+          if [ -z "$POSTGRES_URL_NON_POOLING" ]; then missing="$missing POSTGRES_URL_NON_POOLING"; fi
+          if [ -z "$DEEPSEEK_API_KEY" ]; then missing="$missing DEEPSEEK_API_KEY"; fi
+          if [ -n "$missing" ]; then
+            echo "::error::缺少 secrets：$missing。配置方法见 README 的「评测回归门槛」一节。"
+            exit 1
+          fi
+          echo "secrets 已配置"
+
+      - name: 安装依赖
+        run: npm ci
+
+      # 用 env 传输入，避免把 workflow_dispatch 的字符串直接拼进 shell 命令
+      - name: 跑评测门槛
+        env:
+          EVAL_ID: ${{ inputs.eval_id }}
+          MIN_SCORE: ${{ inputs.min_score }}
+        run: npm run eval:gate -- --eval "$EVAL_ID" --min "$MIN_SCORE"
